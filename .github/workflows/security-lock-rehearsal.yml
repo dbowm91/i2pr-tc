@@ -1,0 +1,53 @@
+name: Frozen TC security lock rehearsal
+on:
+  push:
+    branches: [work/security-lock-refresh-rehearsal]
+    paths: [.github/workflows/security-lock-rehearsal.yml]
+permissions:
+  contents: read
+jobs:
+  locked:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 41521706b6883a96a0536f4548232dbfb6dff5a3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.89
+          components: rustfmt, clippy
+      - name: Resolve exact security fix versions
+        run: |
+          cargo update -p tokio --precise 1.53.5
+          cargo update -p serde_json --precise 1.0.157
+          cargo update -p serde --precise 1.0.230
+          cargo update -p pin-project-lite --precise 0.2.19
+          git diff --stat
+          sha256sum Cargo.lock
+          echo LOCK_BEGIN
+          base64 -w 120 Cargo.lock
+          echo LOCK_END
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Workspace tests
+        run: cargo test --workspace --all-targets --locked
+      - name: Workspace check
+        run: cargo check --workspace --all-targets --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Dependency policy
+        run: |
+          cargo +stable install cargo-deny --version 0.22.3 --locked
+          cargo deny check
+      - name: Foundation boundary guard
+        run: python3 scripts/check-foundation-boundaries.py --self-test
+      - name: Declared Rust floor
+        run: |
+          rustc --version
+          cargo metadata --format-version 1 --no-deps | grep -q '"rust_version":"1.89"'
