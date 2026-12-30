@@ -2,7 +2,7 @@
 //!
 //! The signed query channel uses protocol 17 on the local query port. Replies,
 //! errors, and announce queries use protocol 18 on the adjacent raw response
-//! port. This module adds no host-network connector.
+//! port. Both send from the query port. This module adds no host-network connector.
 use crate::{
     TransportError,
     identity::{Destination, DestinationHash},
@@ -84,6 +84,7 @@ impl DhtPorts {
 
     fn response_send_config(self, remote_port: u16) -> sam::SamChannelConfig {
         sam::SamChannelConfig {
+            from_port: self.query,
             to_port: remote_port,
             ..self.response_channel_config()
         }
@@ -207,9 +208,10 @@ pub fn answer_signed_query(
     else {
         return Err(DhtError::Krpc);
     };
-    if matches!(query, Query::AnnouncePeer { .. }) {
+    if matches!(query, Query::AnnouncePeer { .. }) || query_port == 0 {
         return Err(DhtError::Invalid);
     }
+    let response_port = query_port.checked_add(1).ok_or(DhtError::Invalid)?;
     let claimed_id = query_id(&query);
     let remote = CompactNode {
         id: claimed_id,
@@ -223,23 +225,22 @@ pub fn answer_signed_query(
         reply: response.reply.clone(),
     }
     .encode(KrpcLimits::default())?;
-    let response_port = query_port.checked_add(1).ok_or(DhtError::Invalid)?;
     Ok((response_port, wire, response))
 }
 
 /// Raw announce ingress has no authenticated SAM sender. The token authorizes
-/// the Destination hash; the packet's source port only supplies the return
-/// route and is never identity authority.
+/// the Destination hash; the packet's query source port supplies the adjacent
+/// raw response route and is never identity authority.
 pub fn answer_raw_announce(
     core: &mut DhtCore,
     payload: &[u8],
-    response_port: u16,
+    query_port: u16,
     now: u64,
 ) -> Result<(DestinationHash, Vec<u8>, QueryResponse), DhtError> {
     if payload.len() > MAX_DHT_DATAGRAM_BYTES {
         return Err(DhtError::Limit);
     }
-    if response_port == 0 {
+    if !(1..u16::MAX).contains(&query_port) {
         return Err(DhtError::Invalid);
     }
     let KrpcMessage::Query { transaction, query } =
@@ -898,6 +899,9 @@ where
             }
             Err(error) => return Err(error),
         };
+        if datagram.to_port != ports.query {
+            continue;
+        }
         let Some(sender) = datagram.sender else {
             continue;
         };
@@ -959,6 +963,9 @@ where
             }
             Err(error) => return Err(error),
         };
+        if datagram.to_port != ports.response {
+            continue;
+        }
         let Ok(message) = KrpcMessage::decode(&datagram.payload, KrpcLimits::default()) else {
             continue;
         };
@@ -1019,6 +1026,9 @@ where
             }
             KrpcMessage::Query { .. } => {}
         }
+        let Some(response_port) = datagram.from_port.checked_add(1) else {
+            continue;
+        };
         let handled = {
             let Ok(mut core) = core.lock() else {
                 return Err(TransportError::Session("DHT state lock poisoned".into()));
@@ -1039,7 +1049,7 @@ where
             .send_raw(
                 &destination,
                 ports,
-                datagram.from_port,
+                response_port,
                 &response,
                 &cancellation,
             )
@@ -1201,9 +1211,9 @@ mod tests {
                     .send(sam::SamRawDatagram {
                         payload: payload.to_vec(),
                         protocol: sam::I2P_PROTOCOL_RAW,
-                        from_port: ports.response,
+                        from_port: ports.response_send_config(remote_response_port).from_port,
                         to_port: remote_response_port,
-                        sender: Some(self.local.clone()),
+                        sender: None,
                     })
                     .await
                     .map_err(|_| TransportError::Cancelled)?;
@@ -1241,6 +1251,16 @@ mod tests {
         assert!(DhtPorts::new(0).is_err());
         assert!(DhtPorts::new(u16::MAX).is_err());
         assert_eq!(DhtPorts::new(u16::MAX - 1).unwrap().response, u16::MAX);
+        let ports = DhtPorts::new(1234).unwrap();
+        assert_eq!(ports.response_channel_config().listen_port, 1235);
+        assert_eq!(
+            ports.response_send_config(5679),
+            sam::SamChannelConfig {
+                from_port: 1234,
+                to_port: 5679,
+                listen_port: 1235,
+            }
+        );
     }
 
     #[tokio::test]
@@ -1385,8 +1405,12 @@ mod tests {
         .encode(KrpcLimits::default())
         .unwrap();
 
+        assert!(answer_raw_announce(&mut core, &announce, 0, 1_002).is_err());
+        assert!(answer_raw_announce(&mut core, &announce, u16::MAX, 1_002).is_err());
+        assert!(core.tracker().peers(info_hash, false, 4).is_empty());
+
         let (authorized_hash, response, handled) =
-            answer_raw_announce(&mut core, &announce, 22_001, 1_002).unwrap();
+            answer_raw_announce(&mut core, &announce, 22_000, 1_002).unwrap();
         assert_eq!(authorized_hash, DestinationHash(remote.hash()));
         assert_eq!(handled.destination.0, remote.hash());
         assert!(matches!(
@@ -1400,6 +1424,106 @@ mod tests {
             core.tracker().peers(info_hash, false, 4)[0].destination.0,
             remote.hash()
         );
+    }
+
+    #[tokio::test]
+    async fn responder_replies_to_reference_peer_query_source_on_adjacent_raw_port() {
+        let local = destination(1);
+        let remote = destination(2);
+        let remote_node = node(&remote, 22_000, [0x33; 14]);
+        let info_hash = InfoHash([0x77; 20]);
+        let (signed_tx, signed_rx) = mpsc::channel(4);
+        let (raw_tx, raw_rx) = mpsc::channel(4);
+        let (out_raw, mut replies) = mpsc::channel(4);
+        let session = Arc::new(FakeDhtSession {
+            local: local.clone(),
+            remote: remote.clone(),
+            generation: AtomicU64::new(1),
+            lookup_count: AtomicUsize::new(0),
+            signed_sent: StdMutex::new(Vec::new()),
+            raw_sent: StdMutex::new(Vec::new()),
+            out_signed: None,
+            out_raw: Some(out_raw),
+            signed_rx: AsyncMutex::new(signed_rx),
+            raw_rx: AsyncMutex::new(raw_rx),
+        });
+        let responder = Arc::new(DhtResponder::new(
+            session,
+            core(&local),
+            DhtPorts::new(12_000).unwrap(),
+            || 1_001,
+        ));
+        let service = {
+            let responder = responder.clone();
+            tokio::spawn(async move { responder.run().await })
+        };
+        let request = KrpcMessage::Query {
+            transaction: b"get-ref".to_vec(),
+            query: Query::GetPeers {
+                id: remote_node.id,
+                info_hash,
+                noseed: false,
+            },
+        }
+        .encode(KrpcLimits::default())
+        .unwrap();
+        signed_tx
+            .send(sam::SamDatagram {
+                sender: Some(remote.clone()),
+                payload: request,
+                from_port: 22_000,
+                to_port: 12_000,
+            })
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((reply.from_port, reply.to_port), (12_000, 22_001));
+        assert!(reply.sender.is_none());
+        let KrpcMessage::Reply {
+            reply: Reply::Peers { token, .. },
+            ..
+        } = KrpcMessage::decode(&reply.payload, KrpcLimits::default()).unwrap()
+        else {
+            panic!("get_peers reply expected");
+        };
+        let announce = KrpcMessage::Query {
+            transaction: b"announce-ref".to_vec(),
+            query: Query::AnnouncePeer {
+                id: remote_node.id,
+                info_hash,
+                token,
+                port: 0,
+                seed: true,
+            },
+        }
+        .encode(KrpcLimits::default())
+        .unwrap();
+        raw_tx
+            .send(sam::SamRawDatagram {
+                payload: announce,
+                protocol: sam::I2P_PROTOCOL_RAW,
+                from_port: 22_000,
+                to_port: 12_001,
+                sender: None,
+            })
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((reply.from_port, reply.to_port), (12_000, 22_001));
+        assert!(reply.sender.is_none());
+        assert!(matches!(
+            KrpcMessage::decode(&reply.payload, KrpcLimits::default()).unwrap(),
+            KrpcMessage::Reply { transaction, reply: Reply::Pong { .. } }
+                if transaction == b"announce-ref"
+        ));
+        responder.cancel();
+        assert!(service.await.unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -1474,9 +1598,9 @@ mod tests {
             .send(sam::SamRawDatagram {
                 payload: valid,
                 protocol: sam::I2P_PROTOCOL_RAW,
-                from_port: 22_001,
+                from_port: 22_000,
                 to_port: 12_001,
-                sender: Some(remote.clone()),
+                sender: None,
             })
             .await
             .unwrap();
