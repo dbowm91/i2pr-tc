@@ -1046,13 +1046,7 @@ where
         )
         .await?;
         session
-            .send_raw(
-                &destination,
-                ports,
-                response_port,
-                &response,
-                &cancellation,
-            )
+            .send_raw(&destination, ports, response_port, &response, &cancellation)
             .await?;
     }
     Err(TransportError::Cancelled)
