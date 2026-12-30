@@ -33,7 +33,7 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
       - name: Dependency policy
         run: |
-          cargo install cargo-deny --locked
+          cargo +stable install cargo-deny --version 0.22.3 --locked
           cargo deny check
       - name: Foundation boundary guard
         run: python3 scripts/check-foundation-boundaries.py --self-test
