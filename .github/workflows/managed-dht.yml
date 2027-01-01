@@ -1,0 +1,73 @@
+name: Managed DHT contained qualification
+on:
+  pull_request:
+    paths:
+      - qualification/managed-dht/**
+      - .github/workflows/managed-dht.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contained:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: tc
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: dbowm91/i2pr
+          ref: 866094d5d2f5a2018acd2e48a230b1b9d794e41c
+          path: router
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.95.0"
+      - name: Patch only disposable test harness source
+        run: |
+          python3 tc/qualification/managed-dht/patch_router.py router
+          git -C router diff --stat
+          cp router/Cargo.lock "$RUNNER_TEMP/router-baseline.lock"
+      - name: Resolve disposable test dependency graph
+        working-directory: router
+        run: |
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/router-metadata.json"
+          git diff -- Cargo.lock
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          before = tomllib.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "router-baseline.lock").read_text())
+          after = tomllib.loads(pathlib.Path("Cargo.lock").read_text())
+          def registry(doc):
+              return {(p["name"], p["version"], p["source"], p["checksum"]) for p in doc["package"] if p.get("source", "").startswith("registry+")}
+          removed = registry(before) - registry(after)
+          assert not removed, f"unrelated registry identities removed: {removed}"
+          print("Added registry identities:", sorted(registry(after) - registry(before)))
+          PY
+      - name: Build canonical runtime and static evidence application
+        working-directory: router
+        run: |
+          cargo build --locked -p i2pr-app-fixture -p i2pr-apphost -p i2pr-appd -p i2pr-appctl
+          cargo rustc --locked -p i2pr-app-fixture --bin i2pr-app-fixture -- -C target-feature=+crt-static
+          cp target/debug/i2pr-app-fixture target/debug/i2pr-app-fixture-secured
+          if readelf -l target/debug/i2pr-app-fixture-secured | grep -q INTERP; then
+            echo "secured fixture is dynamically linked"; exit 1
+          fi
+          cargo build --locked -p i2pr-app-fixture --bin i2pr-app-fixture
+      - name: Actual signed secured manager gateway DHT exchange
+        working-directory: router
+        run: |
+          set -o pipefail
+          cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::persisted_autostarts_reach_sam_and_i2cp_again_after_manager_restart -- --exact --test-threads=1 --nocapture |& tee "$RUNNER_TEMP/managed-dht.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/managed-dht.log"
+          test "$(grep -Fc 'TC DHT contained signed GetPeers and raw token-authorized announce: 4 matched raw replies' "$RUNNER_TEMP/managed-dht.log")" -eq 2
+      - name: Check current secured sandbox guard
+        working-directory: router
+        run: |
+          python3 scripts/check-managed-app-secured-sandbox.py
+          python3 scripts/check-managed-app-secured-sandbox.py --self-test
