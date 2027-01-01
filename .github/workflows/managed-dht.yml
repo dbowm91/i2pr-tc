@@ -66,6 +66,7 @@ jobs:
           cargo test --locked -p i2pr-daemon --lib app_runtime_qualification::tests::persisted_autostarts_reach_sam_and_i2cp_again_after_manager_restart -- --exact --test-threads=1 --nocapture |& tee "$RUNNER_TEMP/managed-dht.log"
           grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/managed-dht.log"
           test "$(grep -Fc 'TC DHT contained signed GetPeers and raw token-authorized announce: 4 matched raw replies' "$RUNNER_TEMP/managed-dht.log")" -eq 2
+          test "$(grep -Fc 'TC managed private naming: 2 local hash matches and nonlocal refusals' "$RUNNER_TEMP/managed-dht.log")" -eq 2
       - name: Check current secured sandbox guard
         working-directory: router
         run: |

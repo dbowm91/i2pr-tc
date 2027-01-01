@@ -40,3 +40,37 @@ and live routing are not qualified by this fixture. The secured launcher
 does not permit threads or raw host sockets; no such grants are added.
 Actual x86-64 and AArch64 Linux qualification results must be recorded
 separately; no macOS/Windows secured-app parity claim.
+
+## Managed naming follow-up
+
+The private SAM owner resolves a canonical 52-character lowercase Base32
+hash name through its local session registry only (router `sam.rs`,
+`execute_naming_lookup`, pinned source above). The fixture uses actual
+`NAMING LOOKUP NAME=ME` to obtain the local public Destination, then asks
+the same manager for its canonical hash name. A small bounded adapter in
+the disposable evidence application uses TC's existing typed SAM reply
+parser and Destination decoder, requires successful Naming result and
+exact echoed canonical name, and verifies SHA-256 of returned bytes against
+the expected hash. It rejects an actual nonlocal hash lookup with typed
+KEY_NOT_FOUND, an unsolicited reply name, a relabelled mismatching
+Destination, and an over-limit reply. The original two-app signed install
+and restart qualification repeats both rows and original DHT exchanges.
+The absent hash is synthetic, not an independently reachable peer.
+See the [SAM v3 specification](https://www.i2p.net/en/docs/api/samv3/)
+and [I2P naming](https://www.i2p.net/en/docs/overview/naming/).
+
+**Remote signed sender prerequisite:** the current manager discards the
+already authenticated full signed Destination when projecting the SDK
+event and publishes only the hash. A local naming lookup cannot retrieve
+a remote sender merely because its signed packet was verified. Prefer a
+separately reviewed, version-negotiated signed-event extension projecting
+the bounded, verified full Destination already owned by DatagramManager,
+only to the same authenticated DATAGRAM child owner. Require hash equality,
+protocol17/authenticated state and existing payload/owner bounds; raw18
+events must never gain an authenticated Destination. Preserve legacy wire
+minor and grants; absent or mismatched full Destination fails closed.
+A bounded scoped naming cache is a more complicated alternative with
+lifetime/authority concerns; no general lookup expansion is proposed.
+Neither option is implemented here. The concurrent DhtResponder owns
+Tokio worker tasks; a cancellable single-owner managed event pump and
+durable state remain distinct prerequisites, not part of this fixture.

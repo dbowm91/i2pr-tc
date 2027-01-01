@@ -39,6 +39,48 @@ def fixture(text):
         assert!(naming.starts_with("NAMING REPLY RESULT=OK"));
         let encoded = naming.split_whitespace().find_map(|v| v.strip_prefix("VALUE=")).unwrap().trim_matches('"');
         let local = Destination::from_bytes(decode_base64(encoded.as_bytes(), 8192).unwrap()).unwrap();
+        use i2pr_tc_i2p::{TransportError, identity::encode_base32,
+            sam::{SamLimits, SamReplyKind, SamResult, encode_naming_lookup, parse_reply_block}};
+        let checked_lookup = |wire: &str, expected: [u8; 32]| -> Result<Destination, TransportError> {
+            let response = parse_reply_block(wire.as_bytes(), &SamLimits::default())?;
+            response.require_ok()?;
+            let name = format!("{}.b32.i2p", encode_base32(&expected));
+            if response.kind() != SamReplyKind::Naming || response.option("NAME") != Some(name.as_str()) {
+                return Err(TransportError::Protocol);
+            }
+            let destination = response.destination("VALUE")?;
+            if destination.hash() != expected {
+                return Err(TransportError::Address);
+            }
+            Ok(destination)
+        };
+        let local_name = format!("{}.b32.i2p", encode_base32(&local.hash()));
+        let command = encode_naming_lookup(&local_name).unwrap();
+        session.send(sam, &command).await
+            .map_err(|e| FixtureError::Transport(e.to_string()))?;
+        let local_reply = read_sdk_sam_line(&mut session, sam).await?;
+        assert_eq!(checked_lookup(&local_reply, local.hash()).unwrap(), local);
+
+        let missing_hash = [0xA5; 32];
+        assert_ne!(missing_hash, local.hash());
+        let missing_name = format!("{}.b32.i2p", encode_base32(&missing_hash));
+        let command = encode_naming_lookup(&missing_name).unwrap();
+        session.send(sam, &command).await
+            .map_err(|e| FixtureError::Transport(e.to_string()))?;
+        let missing_reply = read_sdk_sam_line(&mut session, sam).await?;
+        let missing = parse_reply_block(missing_reply.as_bytes(), &SamLimits::default()).unwrap();
+        assert_eq!(missing.kind(), SamReplyKind::Naming);
+        assert_eq!(missing.result(), Some(SamResult::KeyNotFound));
+        assert!(matches!(checked_lookup(&missing_reply, missing_hash),
+            Err(TransportError::SamReply(SamResult::KeyNotFound))));
+        assert!(matches!(checked_lookup(&local_reply, missing_hash), Err(TransportError::Protocol)));
+        let relabelled = format!("NAMING REPLY RESULT=OK NAME={} VALUE={}", missing_name, encoded);
+        assert!(matches!(checked_lookup(&relabelled, missing_hash), Err(TransportError::Address)));
+        let oversized = "A".repeat(SamLimits::default().max_reply_bytes + 1);
+        assert!(checked_lookup(&oversized, local.hash()).is_err());
+        transcript::note(&request.transcript, "tc-naming-row",
+            serde_json::json!({"local_hash_verified":true, "nonlocal_key_not_found":true,
+                "wrong_name_refused":true, "wrong_hash_refused":true, "bounded_reply":true}))?;
         let ports = DhtPorts::new(301).unwrap();
         let remote = DhtPorts::new(401).unwrap();
         let local_id = NodeId::from_destination(DestinationHash(local.hash()), ports.query, [0x11; 14]).unwrap();
@@ -201,6 +243,17 @@ def transcript(text):
             assert_eq!(detail["response_target"], 302);
             assert_eq!(detail["request_target"], if detail["request_protocol"] == 17 { 401 } else { 402 });
         }
+        let naming = outcome.transcript.iter().filter(|row|
+            row.get("step").and_then(|value| value.as_str()) == Some("tc-naming-row")
+        ).collect::<Vec<_>>();
+        assert_eq!(naming.len(), 2);
+        for row in naming {
+            for key in ["local_hash_verified", "nonlocal_key_not_found", "wrong_name_refused",
+                "wrong_hash_refused", "bounded_reply"] {
+                assert_eq!(row["detail"][key], true);
+            }
+        }
+        eprintln!("TC managed private naming: 2 local hash matches and nonlocal refusals");
         eprintln!("TC DHT contained signed GetPeers and raw token-authorized announce: 4 matched raw replies");
 ''')
 
